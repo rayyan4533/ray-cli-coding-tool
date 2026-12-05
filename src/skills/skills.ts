@@ -27,7 +27,8 @@ export const SKILL_DIRS: { source: SkillSource; dir: string }[] = [
 //   ---
 //   1. first step ...
 export function parseSkill(text: string, source: SkillSource, fallbackName: string): Skill | null {
-  const match = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  // Files saved on Windows end lines with \r\n; normalize so the --- header still matches.
+  const match = text.replace(/\r\n/g, "\n").match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
   if (!match) return null;
   const fields: Record<string, string> = {};
   for (const line of match[1]!.split("\n")) {
