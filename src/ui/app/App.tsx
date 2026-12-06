@@ -82,6 +82,10 @@ export function App({ mode, model, resume }: AppProps) {
   const [menuIndex, setMenuIndex] = useState(0);
   const [menuLeft, setMenuLeft] = useState(0); // column where the open dropdown starts
   const [panelOpen, setPanelOpen] = useState(false);
+  // While the panel is open the keyboard goes to its list or to the chat box.
+  const [panelFocused, setPanelFocused] = useState(false);
+  // Bumped to restart the chat box so its cursor lands at the end of text typed into the panel.
+  const [inputKey, setInputKey] = useState(0);
   const [sessions, setSessions] = useState<SDKSessionInfo[]>([]);
   const [panelIndex, setPanelIndex] = useState(0);
   const [renameDraft, setRenameDraft] = useState<string | null>(null);
@@ -98,6 +102,9 @@ export function App({ mode, model, resume }: AppProps) {
   const rateRef = useRef<DOMElement>(null);
   // Mode and model choice carry over when you switch sessions.
   const settingsRef = useRef({ mode, choice: model });
+  // Read by the session loop, which only sees the state from when it started.
+  const panelOpenRef = useRef(false);
+  panelOpenRef.current = panelOpen;
 
   const print = (line: string) => setLines((prev) => [...prev, line]);
 
@@ -164,6 +171,7 @@ export function App({ mode, model, resume }: AppProps) {
           const taskDone = await controller.observe(message);
           if (taskDone && !cancelled) {
             setBusy(false);
+            if (panelOpenRef.current) void refreshSessions(); // the panel stays open, keep it current
             session.query
               .getContextUsage()
               .then((usage) => !cancelled && setContextLine(contextSummary(usage)))
@@ -202,13 +210,30 @@ export function App({ mode, model, resume }: AppProps) {
       setPanelIndex(0);
       setRenameDraft(null);
       setPanelOpen(true);
+      setPanelFocused(true);
     } catch {
       print(fmt.error("Could not list sessions."));
     }
   }
 
+  async function refreshSessions() {
+    try {
+      setSessions(await listProjectSessions(30));
+    } catch {
+      // keep the old list
+    }
+  }
+
+  // Typing while the list has the keyboard: the text goes to the chat box, the panel stays.
+  function typeIntoChat(text: string) {
+    setDraft((d) => d + text);
+    setPanelFocused(false);
+    setInputKey((k) => k + 1);
+  }
+
+  // The panel stays open after a switch (only Tab or clicking ✕ close it); you go back to chatting.
   function resumeSession(id: string) {
-    setPanelOpen(false);
+    setPanelFocused(false);
     if (busy) return print(fmt.error("Wait for the agent to finish before switching sessions."));
     if (id === status.id) return;
     setResumeId(id);
@@ -224,7 +249,7 @@ export function App({ mode, model, resume }: AppProps) {
     }
   }
 
-  // Tab opens and closes the sessions panel.
+  // Tab opens and closes the sessions panel (the only key that closes it).
   useInput(
     (_input, key) => {
       if (key.tab && !menu) togglePanel();
@@ -326,12 +351,12 @@ export function App({ mode, model, resume }: AppProps) {
   }
 
   // Open a header dropdown right under its label (or close it if it is already open).
+  // The sessions panel stays open behind it.
   function toggleMenu(kind: MenuKind) {
     if (menu === kind) return setMenu(null);
     if (busy) return print(fmt.error(`Wait for the agent to finish before changing the ${kind}.`));
     const session = sessionRef.current;
     if (!session) return;
-    setPanelOpen(false);
     const label = kind === "mode" ? modeLabelRef.current : modelLabelRef.current;
     const x = label ? measureElement(label).x : 0;
     setMenuLeft(Math.max(0, Math.min(x, columns - MENU_WIDTH[kind])));
@@ -400,9 +425,11 @@ export function App({ mode, model, resume }: AppProps) {
     if (!overPanel) {
       if (event.button === "wheel-up") scrollBy(3);
       else if (event.button === "wheel-down") scrollBy(-3);
+      else if (event.button === "left" && renameDraft === null) setPanelFocused(false); // back to the chat box
       return;
     }
     if (renameDraft !== null) return;
+    if (event.button === "left") setPanelFocused(true);
 
     if (event.button === "wheel-up") return setPanelIndex((i) => Math.max(i - 1, 0));
     if (event.button === "wheel-down") return setPanelIndex((i) => Math.min(i + 1, sessions.length - 1));
@@ -503,6 +530,24 @@ export function App({ mode, model, resume }: AppProps) {
             <Text color="cyan">↓ {fitted.newerBelow} newer line(s) · scroll down or PageDown</Text>
           )}
         </Box>
+        {panelOpen && (
+          <SessionsPanel
+            sessions={sessions}
+            currentId={status.id}
+            height={middleRows}
+            focused={panelFocused}
+            active={!menu && !approval && !planChoice && !rating}
+            index={panelIndex}
+            setIndex={setPanelIndex}
+            renameDraft={renameDraft}
+            setRenameDraft={setRenameDraft}
+            onResume={resumeSession}
+            onRename={renameSession}
+            setFocused={setPanelFocused}
+            onType={typeIntoChat}
+          />
+        )}
+        {/* After the panel, so an open dropdown draws on top of it. */}
         {menu === "mode" && (
           <Box position="absolute" top={0} left={menuLeft}>
             <Dropdown
@@ -530,20 +575,6 @@ export function App({ mode, model, resume }: AppProps) {
               onClose={() => setMenu(null)}
             />
           </Box>
-        )}
-        {panelOpen && (
-          <SessionsPanel
-            sessions={sessions}
-            currentId={status.id}
-            height={middleRows}
-            index={panelIndex}
-            setIndex={setPanelIndex}
-            renameDraft={renameDraft}
-            setRenameDraft={setRenameDraft}
-            onResume={resumeSession}
-            onRename={renameSession}
-            onClose={() => setPanelOpen(false)}
-          />
         )}
       </Box>
 
@@ -602,11 +633,18 @@ export function App({ mode, model, resume }: AppProps) {
           <Text color={busy ? "gray" : "green"}>{busy ? "… " : "› "}</Text>
           <Box flexGrow={1}>
             <TextInput
+              key={inputKey}
               value={draft}
               onChange={setDraft}
               onSubmit={submit}
-              focus={!panelOpen && !menu}
-              placeholder={busy ? "Agent working…" : "Message, /plan <task>, /help, or Tab for sessions"}
+              focus={!menu && !(panelOpen && panelFocused) && renameDraft === null}
+              placeholder={
+                busy
+                  ? "Agent working…"
+                  : panelOpen
+                    ? "Message · ↑↓ pick a session · Tab closes the list"
+                    : "Message, /plan <task>, /model, /mode, /help, or Tab for sessions"
+              }
             />
           </Box>
           <Box ref={rateRef}>

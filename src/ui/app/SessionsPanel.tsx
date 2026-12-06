@@ -19,40 +19,52 @@ type Props = {
   sessions: SDKSessionInfo[];
   currentId: string | null;
   height: number;
+  focused: boolean; // the list has the keyboard; otherwise the chat box does
+  active: boolean; // off while a dropdown or a question owns the keys
   index: number;
   setIndex: (update: (i: number) => number) => void;
   renameDraft: string | null;
   setRenameDraft: (value: string | null) => void;
   onResume: (id: string) => void;
   onRename: (id: string, title: string) => void;
-  onClose: () => void;
+  setFocused: (focused: boolean) => void;
+  onType: (text: string) => void;
 };
 
 export function SessionsPanel({
   sessions,
   currentId,
   height,
+  focused,
+  active,
   index,
   setIndex,
   renameDraft,
   setRenameDraft,
   onResume,
   onRename,
-  onClose,
+  setFocused,
+  onType,
 }: Props) {
   const selected = sessions[index];
   const renaming = renameDraft !== null;
 
   // Moving around the list (off while renaming, so typing "r" doesn't trigger it).
+  // The panel stays open while you chat: ↑↓ always come here (the chat box ignores them)
+  // and take the keyboard; Esc or just typing hands it back to the chat box. Tab closes.
   useInput(
     (input, key) => {
-      if (key.upArrow) setIndex((i) => Math.max(i - 1, 0));
-      else if (key.downArrow) setIndex((i) => Math.min(i + 1, sessions.length - 1));
+      if (key.upArrow || key.downArrow) {
+        setFocused(true);
+        if (key.upArrow) setIndex((i) => Math.max(i - 1, 0));
+        else setIndex((i) => Math.min(i + 1, sessions.length - 1));
+      } else if (!focused) return;
       else if (key.return && selected) onResume(selected.sessionId);
       else if (input === "r" && selected) setRenameDraft(sessionTitle(selected));
-      else if (key.escape) onClose();
+      else if (key.escape) setFocused(false);
+      else if (input && !key.ctrl && !key.meta) onType(input);
     },
-    { isActive: !renaming }
+    { isActive: active && !renaming }
   );
 
   // Esc cancels a rename.
@@ -78,7 +90,7 @@ export function SessionsPanel({
       width={PANEL_WIDTH}
       height={height}
       borderStyle="round"
-      borderColor="magenta"
+      borderColor={focused ? "magenta" : "gray"}
       paddingX={1}
     >
       <Text bold color="magenta">
@@ -113,7 +125,11 @@ export function SessionsPanel({
       </Box>
 
       <Text dimColor wrap="truncate-end">
-        {renaming ? "⏎ save · esc cancel" : "click/↑↓ · ⏎ resume · r rename"}
+        {renaming
+          ? "⏎ save · esc cancel"
+          : focused
+            ? "click/↑↓ · ⏎ resume · r rename · esc chat"
+            : "click/↑↓ select · tab close"}
       </Text>
     </Box>
   );
