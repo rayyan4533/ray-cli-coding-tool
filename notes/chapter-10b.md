@@ -41,7 +41,9 @@ render(<App/>, { alternateScreen: true })    <- blank second screen, like vim
 | `useWindowSize` | rows/columns, redraws on resize |
 
 ## Part 2 — Sessions panel
-- Tab (or `/sessions`) opens it; ↑↓ move, Enter resume, `r` inline rename, Esc close.
+- Tab (or `/sessions`) opens it; ↑↓ move, Enter resume, `r` inline rename. Only Tab
+  (or clicking ✕ close) closes it: Esc or just typing hands the keys back to the chat
+  box and the panel stays open while you chat; ↑↓ take the keys back to the list.
 - Switching = changing `resumeId` state. `useEffect([resumeId])` cleans up the
   old session (close query, answer "no" to any pending approval) and starts the
   new one with `resume`.
@@ -65,6 +67,9 @@ click → ESC [ < 0 ; 70 ; 6 M   button ; column ; row ; M press / m release
 - Panel state (index, rename draft) lifted up into App ("lifting state up").
 - Click once = select, again = resume. Ignored during approvals and renames.
 - Side effect: drag-to-select needs Option/Shift while mouse mode is on.
+- Windows: Node's raw mode drops mouse input, so `enableWindowsVtInput()` has a tiny
+  PowerShell child turn on the console's VT-input flag (0x200); clicks then arrive as
+  the same ESC[<… text. Reports split over two chunks are glued back together.
 
 ## Commands
 ```
