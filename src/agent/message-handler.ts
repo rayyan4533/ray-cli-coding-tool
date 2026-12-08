@@ -6,6 +6,8 @@ import { formatTokens } from "./context.js";
 export type MessageHandlerOptions = {
   verbose?: boolean;
   model?: string;
+  mode?: string; // shown in the status line after each reply
+  showInit?: boolean; // the "Session started" line (the full-screen UI shows this in its side panel)
 };
 type Block = { type: string;[key: string]: unknown };
 
@@ -28,14 +30,14 @@ export function formatMessage(
   message: SDKMessage,
   options: MessageHandlerOptions = {}
 ): string[] {
-  const { verbose = false, model } = options;
+  const { verbose = false, model, mode, showInit = true } = options;
   const lines: string[] = [];
 
   if (verbose) lines.push(fmt.dim(`[${message.type}]`));
 
   switch (message.type) {
     case "system": {
-      if (message.subtype === "init") {
+      if (message.subtype === "init" && showInit) {
         lines.push(
           fmt.system(
             `Session started · model: ${message.model} · id: ${message.session_id.slice(0, 8)}…`
@@ -75,15 +77,18 @@ export function formatMessage(
     }
 
     case "result": {
-      if (message.subtype === "success") {
-        if (message.result?.trim()) lines.push(fmt.success("\n" + message.result.trim()));
-      } else {
-        lines.push(fmt.error(`Stopped: ${message.subtype}`));
-      }
-      const label = model ? `${model} · ` : "";
-      lines.push(
-        fmt.dim(`Done · ${label}${message.num_turns} turns · $${message.total_cost_usd.toFixed(4)}`)
-      );
+      // The final answer is not printed again here: it already arrived as the
+      // last assistant message (printing message.result showed every reply twice).
+      if (message.subtype !== "success") lines.push(fmt.error(`Stopped: ${message.subtype}`));
+      // One quiet status line per reply: ▣ Agent · model · turns · cost · time
+      const parts = [
+        mode ? mode[0]!.toUpperCase() + mode.slice(1) : "Done",
+        ...(model ? [model] : []),
+        `${message.num_turns} turns`,
+        `$${message.total_cost_usd.toFixed(4)}`,
+        `${(message.duration_ms / 1000).toFixed(1)}s`,
+      ];
+      lines.push("", fmt.dim(`▣ ${parts.join(" · ")}`), "");
       break;
     }
 

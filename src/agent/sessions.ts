@@ -39,14 +39,16 @@ export async function renameProjectSession(id: string, title: string): Promise<v
   await renameSession(id, title, { dir: PROJECT_DIR });
 }
 
-export async function loadHistory(id: string, limit = 20): Promise<string[]> {
+// Your messages come back as { user } so the UI can draw them as blocks.
+export async function loadHistory(id: string, limit = 20): Promise<(string | { user: string })[]> {
   const messages = await getSessionMessages(id, { dir: PROJECT_DIR });
-  const lines: string[] = [];
+  const lines: (string | { user: string })[] = [];
   for (const m of messages.slice(-limit)) {
     const content = (m.message as { content?: unknown } | null)?.content;
     const text = getText(content).trim();
     if (!text) continue; // tool calls and tool results have no plain text
-    lines.push(m.type === "user" ? fmt.label(`You: ${text}`) : fmt.assistant(text));
+    // Hide the skill playbook ray added to your message: show only what you typed.
+    lines.push(m.type === "user" ? { user: text.split("\n\n---\nray-cli chose the ")[0]!.trim() } : fmt.assistant(text));
   }
   return lines;
 }

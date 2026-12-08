@@ -9,12 +9,18 @@ export type Fitted = {
 // The transcript keeps whole messages, but the screen has rows. One message can be
 // many rows: it may contain "\n", and a long line wraps onto the next row.
 // `scroll` = how many lines up from the bottom you have scrolled (0 = newest).
-export function fitRows(messages: string[], rows: number, width: number, scroll = 0): Fitted {
+// `indent(line)` = columns the screen adds in front of that line (it wraps sooner).
+export function fitRows(
+  messages: string[],
+  rows: number,
+  width: number,
+  scroll = 0,
+  indent: (line: string) => number = () => 0
+): Fitted {
   const all = messages.flatMap((m) => m.split("\n"));
-  const usableWidth = Math.max(width, 10);
   // Colour codes take no space on screen, so measure the plain text.
   const height = (line: string) =>
-    Math.max(1, Math.ceil(stripVTControlCharacters(line).length / usableWidth));
+    Math.max(1, Math.ceil(stripVTControlCharacters(line).length / Math.max(width - indent(line), 10)));
 
   const maxScroll = Math.max(0, all.length - 1);
   const offset = Math.min(Math.max(scroll, 0), maxScroll);

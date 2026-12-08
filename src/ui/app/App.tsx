@@ -5,7 +5,7 @@ import type { SDKSessionInfo } from "@anthropic-ai/claude-agent-sdk";
 import { createSession, type AgentSession } from "../../agent/create-session.js";
 import { formatMessage } from "../../agent/message-handler.js";
 import { cliModeToPermissionMode, type CliMode } from "../../agent/modes.js";
-import { listProjectSessions, loadHistory, renameProjectSession } from "../../agent/sessions.js";
+import { listProjectSessions, loadHistory, renameProjectSession, sessionTitle } from "../../agent/sessions.js";
 import { MODELS, MODEL_CHOICES, OPTIMIZED, choiceLabel, findModel, type ModelChoice } from "../../config/models.js";
 import { CLI_MODES, MODE_DESCRIPTIONS } from "../../config/constants.js";
 import { handleSlashCommand } from "../../commands/chat.js";
@@ -17,7 +17,11 @@ import { DROPDOWN_LIST_OFFSET, Dropdown, type DropdownItem } from "./Dropdown.js
 import { APPROVAL_CHOICES, type ApprovalLevel } from "../../agent/permissions.js";
 import { PANEL_LIST_OFFSET, PANEL_WIDTH, SessionsPanel, panelWindow } from "./SessionsPanel.js";
 import { useMouse } from "./use-mouse.js";
-import { AVATAR_ROWS, Avatar } from "./Avatar.js";
+import { LOGO_ROWS, Logo } from "./Logo.js";
+import { BAR_EXTRA_ROWS, Bar } from "./Bar.js";
+import { InfoPanel, type SessionUsage } from "./InfoPanel.js";
+import { SIDE_MIN_COLUMNS, THEME, folderLabel } from "./theme.js";
+import { indentOf, toLines, type Entry } from "./transcript.js";
 import { fitRows } from "./fit-rows.js";
 import { OTHER, REASONS, rateLastRun } from "../../quality/rating.js";
 import type { Score } from "../../quality/db.js";
@@ -67,7 +71,9 @@ export function App({ mode, model, resume }: AppProps) {
   const { exit } = useApp();
   const { rows, columns } = useWindowSize();
 
-  const [lines, setLines] = useState<string[]>([]);
+  const [lines, setLines] = useState<Entry[]>([]);
+  // Cost and turns of this session's replies, for the side panel.
+  const [usage, setUsage] = useState<SessionUsage>({ costUsd: 0, turns: 0, replies: 0 });
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [approval, setApproval] = useState<Approval | null>(null);
@@ -81,6 +87,7 @@ export function App({ mode, model, resume }: AppProps) {
   const [menu, setMenu] = useState<MenuKind | null>(null); // which dropdown is open
   const [menuIndex, setMenuIndex] = useState(0);
   const [menuLeft, setMenuLeft] = useState(0); // column where the open dropdown starts
+  const [menuTop, setMenuTop] = useState(0); // row where it starts (it opens above the ask box)
   const [panelOpen, setPanelOpen] = useState(false);
   // While the panel is open the keyboard goes to its list or to the chat box.
   const [panelFocused, setPanelFocused] = useState(false);
@@ -95,7 +102,7 @@ export function App({ mode, model, resume }: AppProps) {
 
   const sessionRef = useRef<AgentSession | null>(null);
   const controllerRef = useRef<TaskController | null>(null);
-  // Header pieces you can click; measured when a click arrives.
+  // Labels you can click (in the ask box and the footer); measured when a click arrives.
   const modeLabelRef = useRef<DOMElement>(null);
   const modelLabelRef = useRef<DOMElement>(null);
   const sessionsLabelRef = useRef<DOMElement>(null);
@@ -107,6 +114,8 @@ export function App({ mode, model, resume }: AppProps) {
   panelOpenRef.current = panelOpen;
 
   const print = (line: string) => setLines((prev) => [...prev, line]);
+  // Your own message: drawn as a block with a bar on the left.
+  const printUser = (text: string) => setLines((prev) => [...prev, { user: text }]);
 
   const syncStatus = (session: AgentSession) => {
     settingsRef.current = { mode: session.mode, choice: session.choice };
@@ -129,6 +138,8 @@ export function App({ mode, model, resume }: AppProps) {
     setScroll(0);
     setBusy(false);
     setContextLine(null);
+    setUsage({ costUsd: 0, turns: 0, replies: 0 });
+    void refreshSessions(); // the side panel shows this session's title
 
     const session = createSession(mode, choice, {
       resume: resumeId,
@@ -167,11 +178,16 @@ export function App({ mode, model, resume }: AppProps) {
             session.id = message.session_id;
             syncStatus(session);
           }
-          for (const line of formatMessage(message, { model: session.model })) print(line);
+          const lines = formatMessage(message, { model: session.model, mode: session.mode, showInit: false });
+          for (const line of lines) print(line);
+          if (message.type === "result") {
+            const { total_cost_usd, num_turns } = message;
+            setUsage((u) => ({ costUsd: u.costUsd + total_cost_usd, turns: u.turns + num_turns, replies: u.replies + 1 }));
+          }
           const taskDone = await controller.observe(message);
           if (taskDone && !cancelled) {
             setBusy(false);
-            if (panelOpenRef.current) void refreshSessions(); // the panel stays open, keep it current
+            void refreshSessions(); // keeps the session title and the sessions list current
             session.query
               .getContextUsage()
               .then((usage) => !cancelled && setContextLine(contextSummary(usage)))
@@ -330,15 +346,24 @@ export function App({ mode, model, resume }: AppProps) {
     { isActive: approval !== null }
   );
 
-  // Header (as tall as the avatar, no border) + bottom box take their rows; the middle gets the rest.
-  // The bottom is the input (3 rows) or the plan choice (border 2 + 5 lines = 7).
-  const HEADER_ROWS = AVATAR_ROWS;
-  const bottomRows = planChoice
-    ? 7
+  // Nothing said yet in this session: show the welcome screen (logo + ask box in the middle).
+  const welcome = lines.length === 0;
+  // The right column: the sessions list after Tab, otherwise session info on wide screens.
+  const showInfo = !welcome && !panelOpen && columns >= SIDE_MIN_COLUMNS;
+  const sideWidth = panelOpen || showInfo ? PANEL_WIDTH : 0;
+
+  // Chat screen, top to bottom: 1 blank row, the conversation, the bottom box, the footer (1 row).
+  // The bottom box is a Bar (a blank row above and below its content):
+  // the ask box has 2 lines, the plan choice 5, a reason list 1 + reasons + 1, the rest 1.
+  const bottomContent = planChoice
+    ? 2 + APPROVAL_CHOICES.length
     : rating?.step === "reason"
-      ? 2 + 1 + REASONS[rating.score].length + 1 // border, title, reasons, other/skip line
-      : 3;
-  const middleRows = Math.max(rows - HEADER_ROWS - bottomRows, 4);
+      ? 1 + REASONS[rating.score].length + 1
+      : approval || rating
+        ? 1
+        : 2;
+  const bottomRows = bottomContent + BAR_EXTRA_ROWS;
+  const middleRows = Math.max(rows - 1 - bottomRows - 1, 4);
 
   function scrollBy(amount: number) {
     setScroll((s) => Math.min(Math.max(s + amount, 0), maxScrollRef.current));
@@ -350,7 +375,7 @@ export function App({ mode, model, resume }: AppProps) {
     else void openPanel();
   }
 
-  // Open a header dropdown right under its label (or close it if it is already open).
+  // Open a dropdown right above its label in the ask box (or close it if it is already open).
   // The sessions panel stays open behind it.
   function toggleMenu(kind: MenuKind) {
     if (menu === kind) return setMenu(null);
@@ -358,8 +383,11 @@ export function App({ mode, model, resume }: AppProps) {
     const session = sessionRef.current;
     if (!session) return;
     const label = kind === "mode" ? modeLabelRef.current : modelLabelRef.current;
-    const x = label ? measureElement(label).x : 0;
-    setMenuLeft(Math.max(0, Math.min(x, columns - MENU_WIDTH[kind])));
+    const box = label ? measureElement(label) : { x: 0, y: rows - 2 };
+    // Border (2) + title + help line = 4 rows around the items.
+    const height = (kind === "mode" ? MODE_ITEMS.length : MODEL_ITEMS.length) + 4;
+    setMenuLeft(Math.max(0, Math.min(box.x, columns - MENU_WIDTH[kind])));
+    setMenuTop(Math.max(0, box.y - height - 1));
     setMenuIndex(
       kind === "mode"
         ? Math.max(CLI_MODES.indexOf(session.mode), 0)
@@ -386,31 +414,28 @@ export function App({ mode, model, resume }: AppProps) {
     if (choice !== "optimized") print(fmt.dim("  Escalation is off while you pick a model yourself."));
   }
 
-  // Is the click inside this header piece? Measured live, so it works at any width.
+  // Is the click inside this label? Measured live, so it works at any width.
   function hit(ref: RefObject<DOMElement | null>, x: number, y: number): boolean {
     if (!ref.current) return false;
     const box = measureElement(ref.current);
     return x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height;
   }
 
-  // Mouse: click the header's right side to toggle the panel;
+  // Mouse: click mode / model / 🙂 rate in the ask box, or "tab sessions" in the footer;
   // inside the panel, click a row to select it, click it again to resume; wheel moves.
   useMouse((event) => {
     if (approval || planChoice || rating) return;
-    if (event.button === "left" && hit(rateRef, event.x, event.y)) return openRating();
-
-    if (event.y < HEADER_ROWS) {
-      if (event.button !== "left") return;
+    if (event.button === "left") {
+      if (hit(rateRef, event.x, event.y)) return openRating();
       if (hit(modeLabelRef, event.x, event.y)) return toggleMenu("mode");
       if (hit(modelLabelRef, event.x, event.y)) return toggleMenu("model");
-      if (hit(sessionsLabelRef, event.x, event.y)) togglePanel();
-      return;
+      if (hit(sessionsLabelRef, event.x, event.y)) return togglePanel();
     }
 
     if (menu) {
       if (event.button !== "left") return;
       const count = menu === "mode" ? MODE_ITEMS.length : MODEL_ITEMS.length;
-      const row = event.y - HEADER_ROWS - DROPDOWN_LIST_OFFSET;
+      const row = event.y - menuTop - DROPDOWN_LIST_OFFSET;
       const inside = event.x >= menuLeft && event.x < menuLeft + MENU_WIDTH[menu];
       if (!inside || row < 0 || row >= count) return setMenu(null); // click outside closes it
       if (row !== menuIndex) return setMenuIndex(row);
@@ -435,8 +460,9 @@ export function App({ mode, model, resume }: AppProps) {
     if (event.button === "wheel-down") return setPanelIndex((i) => Math.min(i + 1, sessions.length - 1));
     if (event.button !== "left") return;
 
-    const { start, listRows } = panelWindow(panelIndex, sessions.length, middleRows);
-    const row = event.y - HEADER_ROWS - PANEL_LIST_OFFSET;
+    // The panel now runs the full height of the screen, from row 0.
+    const { start, listRows } = panelWindow(panelIndex, sessions.length, rows);
+    const row = event.y - PANEL_LIST_OFFSET;
     const target = start + row;
     if (row < 0 || row >= listRows || target >= sessions.length) return;
 
@@ -456,7 +482,7 @@ export function App({ mode, model, resume }: AppProps) {
     if (line === "/mode") return toggleMenu("mode");
     if (line === "/rate") return openRating();
 
-    print(fmt.label(`You: ${line}`));
+    printUser(line);
 
     const controller = controllerRef.current;
     if (!controller) return;
@@ -486,170 +512,227 @@ export function App({ mode, model, resume }: AppProps) {
     await controller.send(line);
   }
 
-  // Text area width: screen minus padding (2), minus the sessions panel when it is open.
-  const textWidth = columns - 2 - (panelOpen ? PANEL_WIDTH : 0);
+  // Conversation width: the left column minus its padding (2).
+  const textWidth = columns - sideWidth - 2;
   // While scrolled up, one row shows how much is hidden below.
-  const fitted = fitRows(lines, scroll > 0 ? middleRows - 1 : middleRows, textWidth, scroll);
+  const fitted = fitRows(toLines(lines, textWidth), scroll > 0 ? middleRows - 1 : middleRows, textWidth, scroll, indentOf);
   maxScrollRef.current = fitted.maxScroll;
-  const shortId = status.id ? status.id.slice(0, 8) : "new";
+  const current = sessions.find((s) => s.sessionId === status.id);
+  const title = current ? sessionTitle(current) : "New session";
+  const planning = status.model.includes("planning");
+
+  // The ask box: what you type, then mode ▾ · model ▾ (click to change) and 🙂 rate.
+  const askBox = (width?: number) => (
+    <Bar width={width}>
+      <Box>
+        <TextInput
+          key={inputKey}
+          value={draft}
+          onChange={setDraft}
+          onSubmit={submit}
+          focus={!menu && !(panelOpen && panelFocused) && renameDraft === null}
+          placeholder={
+            busy
+              ? "ray is working…"
+              : welcome
+                ? 'Ask anything… "fix the bug on the login page"'
+                : panelOpen
+                  ? "Message · ↑↓ pick a session · Tab closes the list"
+                  : "Message, /plan <task>, /help"
+          }
+        />
+      </Box>
+      <Box justifyContent="space-between">
+        <Box>
+          {busy && <Text color={THEME.accent}>⋯ working · </Text>}
+          <Box ref={modeLabelRef}>
+            <Text color="green">{status.mode} ▾</Text>
+          </Box>
+          <Text dimColor> · </Text>
+          <Box ref={modelLabelRef}>
+            <Text color={planning ? "magenta" : "yellow"}>
+              {status.model}
+              {planning ? "" : " ▾"}
+            </Text>
+          </Box>
+        </Box>
+        <Box ref={rateRef}>
+          <Text dimColor>🙂 rate</Text>
+        </Box>
+      </Box>
+    </Bar>
+  );
+
+  // A question in place of the ask box: approve a tool, approve a plan, rate a run.
+  const question = planChoice ? (
+    <Bar color="yellow">
+      <Text color="yellow">Approve this plan? How should ray build it?</Text>
+      {APPROVAL_CHOICES.map((c, i) => (
+        <Text key={c.level}>
+          {"  "}
+          {i + 1}. {c.label}
+          {c.level === "all" ? fmt.dim("  (commands run without asking)") : ""}
+        </Text>
+      ))}
+      <Text>{"  "}4. Don't build (discard the plan)</Text>
+    </Bar>
+  ) : rating?.step === "score" ? (
+    <Bar color="magenta">
+      <Text color="magenta">
+        Rate the last task:  1 👍 good   2 👎 bad   {fmt.dim("(esc cancel)")}
+      </Text>
+    </Bar>
+  ) : rating?.step === "reason" ? (
+    <Bar color="magenta">
+      <Text color="magenta">{rating.score === "good" ? "👍 What went well?" : "👎 What went wrong?"}</Text>
+      {REASONS[rating.score].map((reason, i) => (
+        <Text key={reason}>
+          {"  "}
+          {i + 1}. {reason}
+        </Text>
+      ))}
+      <Text>
+        {"  "}o. other (type your own) {fmt.dim("·")} s. skip {fmt.dim("· esc cancel")}
+      </Text>
+    </Bar>
+  ) : rating?.step === "other" ? (
+    <Bar color="magenta">
+      <Box>
+        <Text color="magenta">Your reason: </Text>
+        <TextInput
+          value={otherDraft}
+          onChange={setOtherDraft}
+          onSubmit={(value) => {
+            const note = value.trim();
+            finishRating(rating.score, note ? OTHER : null, note || null);
+          }}
+          placeholder="what happened? (enter to save, esc to go back)"
+        />
+      </Box>
+    </Bar>
+  ) : approval ? (
+    <Bar color="yellow">
+      <Text color="yellow" wrap="truncate-end">
+        {approval.question} (y/n)
+      </Text>
+    </Bar>
+  ) : null;
+
+  // Bottom line: the folder and git branch on the left, shortcuts on the right.
+  const footer = (width?: number) => (
+    <Box width={width} flexGrow={width ? 0 : 1} justifyContent="space-between">
+      <Text dimColor wrap="truncate-end">
+        {folderLabel()}
+      </Text>
+      <Box>
+        {!welcome && !showInfo && contextLine ? <Text>{contextLine}  </Text> : null}
+        <Box ref={sessionsLabelRef}>
+          <Text>
+            <Text bold>tab</Text>
+            <Text dimColor> {panelOpen ? "close list" : "sessions"}  </Text>
+          </Text>
+        </Box>
+        <Text>
+          <Text bold>/help</Text>
+          <Text dimColor> commands</Text>
+        </Text>
+      </Box>
+    </Box>
+  );
+
+  // The right column: your sessions after Tab, otherwise this session's info.
+  const side = panelOpen ? (
+    <SessionsPanel
+      sessions={sessions}
+      currentId={status.id}
+      height={rows}
+      focused={panelFocused}
+      active={!menu && !approval && !planChoice && !rating}
+      index={panelIndex}
+      setIndex={setPanelIndex}
+      renameDraft={renameDraft}
+      setRenameDraft={setRenameDraft}
+      onResume={resumeSession}
+      onRename={renameSession}
+      setFocused={setPanelFocused}
+      onType={typeIntoChat}
+    />
+  ) : showInfo ? (
+    <InfoPanel
+      height={rows}
+      title={title}
+      id={status.id}
+      mode={status.mode}
+      model={status.model}
+      context={contextLine}
+      usage={usage}
+    />
+  ) : null;
+
+  // Welcome: logo and ask box in the middle of the screen (the logo hides on short screens).
+  const boxWidth = Math.max(Math.min(76, columns - sideWidth - 4), 20);
+  const showLogo = rows >= LOGO_ROWS + 2 + 4 + 1 + 2;
 
   return (
-    <Box flexDirection="column" height={rows}>
-      {/* Header: avatar on the left; "ray" and the labels share one line, level with the eyes. */}
-      <Box height={HEADER_ROWS} paddingX={1}>
-        <Avatar />
-        <Box flexGrow={1} paddingTop={1} paddingLeft={2} justifyContent="space-between">
-          <Text bold color="cyan">
-            ray
-          </Text>
-          <Box>
-            <Text dimColor>{contextLine ? `${contextLine} · ` : ""}</Text>
-            <Box ref={modeLabelRef}>
-              <Text color="green">{status.mode} ▾</Text>
+    <Box height={rows}>
+      {welcome ? (
+        <Box flexDirection="column" flexGrow={1} alignItems="center" justifyContent="center">
+          {showLogo && (
+            <Box marginBottom={2}>
+              <Logo />
             </Box>
-            <Text dimColor> · </Text>
-            <Box ref={modelLabelRef}>
-              <Text color={status.model.includes("planning") ? "magenta" : "yellow"}>
-                {status.model} {status.model.includes("planning") ? "" : "▾"}
-              </Text>
-            </Box>
-            <Text dimColor> · {shortId} · </Text>
-            <Box ref={sessionsLabelRef}>
-              <Text dimColor>{panelOpen ? "✕ close" : "☰ sessions"}</Text>
-            </Box>
-          </Box>
-        </Box>
-      </Box>
-
-      <Box height={middleRows}>
-        <Box flexDirection="column" flexGrow={1} paddingX={1} overflow="hidden">
-          {fitted.lines.map((line, i) => (
-            <Text key={i}>{line}</Text>
-          ))}
-          {fitted.newerBelow > 0 && (
-            <Text color="cyan">↓ {fitted.newerBelow} newer line(s) · scroll down or PageDown</Text>
           )}
-        </Box>
-        {panelOpen && (
-          <SessionsPanel
-            sessions={sessions}
-            currentId={status.id}
-            height={middleRows}
-            focused={panelFocused}
-            active={!menu && !approval && !planChoice && !rating}
-            index={panelIndex}
-            setIndex={setPanelIndex}
-            renameDraft={renameDraft}
-            setRenameDraft={setRenameDraft}
-            onResume={resumeSession}
-            onRename={renameSession}
-            setFocused={setPanelFocused}
-            onType={typeIntoChat}
-          />
-        )}
-        {/* After the panel, so an open dropdown draws on top of it. */}
-        {menu === "mode" && (
-          <Box position="absolute" top={0} left={menuLeft}>
-            <Dropdown
-              title="Mode"
-              items={MODE_ITEMS}
-              current={sessionRef.current?.mode ?? mode}
-              width={MENU_WIDTH.mode}
-              index={menuIndex}
-              setIndex={setMenuIndex}
-              onPick={(m) => void pickMode(m)}
-              onClose={() => setMenu(null)}
-            />
-          </Box>
-        )}
-        {menu === "model" && (
-          <Box position="absolute" top={0} left={menuLeft}>
-            <Dropdown
-              title="Model"
-              items={MODEL_ITEMS}
-              current={sessionRef.current?.choice ?? model}
-              width={MENU_WIDTH.model}
-              index={menuIndex}
-              setIndex={setMenuIndex}
-              onPick={(c) => void pickModel(c)}
-              onClose={() => setMenu(null)}
-            />
-          </Box>
-        )}
-      </Box>
-
-      {planChoice ? (
-        <Box flexDirection="column" borderStyle="round" borderColor="yellow" paddingX={1}>
-          <Text color="yellow">Approve this plan? How should ray build it?</Text>
-          {APPROVAL_CHOICES.map((c, i) => (
-            <Text key={c.level}>
-              {"  "}
-              {i + 1}. {c.label}
-              {c.level === "all" ? fmt.dim("  (commands run without asking)") : ""}
-            </Text>
-          ))}
-          <Text>{"  "}4. Don't build (discard the plan)</Text>
-        </Box>
-      ) : rating?.step === "score" ? (
-        <Box borderStyle="round" borderColor="magenta" paddingX={1}>
-          <Text color="magenta">
-            Rate the last task:  1 👍 good   2 👎 bad   {fmt.dim("(esc cancel)")}
-          </Text>
-        </Box>
-      ) : rating?.step === "reason" ? (
-        <Box flexDirection="column" borderStyle="round" borderColor="magenta" paddingX={1}>
-          <Text color="magenta">{rating.score === "good" ? "👍 What went well?" : "👎 What went wrong?"}</Text>
-          {REASONS[rating.score].map((reason, i) => (
-            <Text key={reason}>
-              {"  "}
-              {i + 1}. {reason}
-            </Text>
-          ))}
-          <Text>
-            {"  "}o. other (type your own) {fmt.dim("·")} s. skip {fmt.dim("· esc cancel")}
-          </Text>
-        </Box>
-      ) : rating?.step === "other" ? (
-        <Box borderStyle="round" borderColor="magenta" paddingX={1}>
-          <Text color="magenta">Your reason: </Text>
-          <TextInput
-            value={otherDraft}
-            onChange={setOtherDraft}
-            onSubmit={(value) => {
-              const note = value.trim();
-              finishRating(rating.score, note ? OTHER : null, note || null);
-            }}
-            placeholder="what happened? (enter to save, esc to go back)"
-          />
-        </Box>
-      ) : approval ? (
-        <Box borderStyle="round" borderColor="yellow" paddingX={1}>
-          <Text color="yellow">
-            {approval.question} (y/n)
-          </Text>
+          {question ?? askBox(boxWidth)}
+          {footer(boxWidth)}
         </Box>
       ) : (
-        <Box borderStyle="round" borderColor={busy ? "gray" : "green"} paddingX={1}>
-          <Text color={busy ? "gray" : "green"}>{busy ? "… " : "› "}</Text>
-          <Box flexGrow={1}>
-            <TextInput
-              key={inputKey}
-              value={draft}
-              onChange={setDraft}
-              onSubmit={submit}
-              focus={!menu && !(panelOpen && panelFocused) && renameDraft === null}
-              placeholder={
-                busy
-                  ? "Agent working…"
-                  : panelOpen
-                    ? "Message · ↑↓ pick a session · Tab closes the list"
-                    : "Message, /plan <task>, /model, /mode, /help, or Tab for sessions"
-              }
-            />
+        <Box flexDirection="column" flexGrow={1}>
+          <Box height={1} />
+          <Box flexDirection="column" height={middleRows} paddingX={1} overflow="hidden">
+            {fitted.lines.map((line, i) => (
+              <Box key={i} paddingLeft={indentOf(line)}>
+                <Text>{line}</Text>
+              </Box>
+            ))}
+            {fitted.newerBelow > 0 && (
+              <Text color="cyan">↓ {fitted.newerBelow} newer line(s) · scroll down or PageDown</Text>
+            )}
           </Box>
-          <Box ref={rateRef}>
-            <Text dimColor>🙂 rate</Text>
+          <Box paddingX={1} flexDirection="column">
+            {question ?? askBox()}
           </Box>
+          <Box paddingX={1}>{footer()}</Box>
+        </Box>
+      )}
+      {side}
+
+      {/* Last, so an open dropdown draws on top of everything. */}
+      {menu === "mode" && (
+        <Box position="absolute" top={menuTop} left={menuLeft}>
+          <Dropdown
+            title="Mode"
+            items={MODE_ITEMS}
+            current={sessionRef.current?.mode ?? mode}
+            width={MENU_WIDTH.mode}
+            index={menuIndex}
+            setIndex={setMenuIndex}
+            onPick={(m) => void pickMode(m)}
+            onClose={() => setMenu(null)}
+          />
+        </Box>
+      )}
+      {menu === "model" && (
+        <Box position="absolute" top={menuTop} left={menuLeft}>
+          <Dropdown
+            title="Model"
+            items={MODEL_ITEMS}
+            current={sessionRef.current?.choice ?? model}
+            width={MENU_WIDTH.model}
+            index={menuIndex}
+            setIndex={setMenuIndex}
+            onPick={(c) => void pickModel(c)}
+            onClose={() => setMenu(null)}
+          />
         </Box>
       )}
     </Box>
